@@ -9,6 +9,18 @@ interface Player {
   team_name: string;
 }
 
+export interface StageProbability {
+  teamId: number;
+  teamName: string;
+  groups: number;   // advanced from group stage
+  r32: number;      // won round of 32 (1st KO round)
+  r16: number;      // won round of 16 (2nd KO round)
+  qf: number;       // won quarterfinals
+  sf: number;       // won semifinals (reached final)
+  final: number;    // played in the final
+  champion: number; // won the tournament
+}
+
 export interface TournamentPrediction {
   champion: Array<{ teamId: number; teamName: string; probability: number }>;
   goldenBoot: Array<{ playerId: number; playerName: string; teamName: string; probability: number }>;
@@ -23,6 +35,7 @@ export interface TournamentPrediction {
       goalsAgainst: number;
     }>;
   }>;
+  stageProbabilities: StageProbability[];
 }
 
 export function runMonteCarloSimulations(
@@ -49,8 +62,13 @@ export function runMonteCarloSimulations(
   const championCounts = new Map<number, number>();
   const goldenBootCounts = new Map<number, { goals: number; count: number }>();
   const groupStandings = new Map<string, Map<number, { points: number; gd: number; gf: number; ga: number }>>();
+  // stage tracking: teamId -> [s0, s1, s2, s3, s4, s5, s6] counts
+  const stageCounts = new Map<number, number[]>();
 
-  teams.forEach((t) => championCounts.set(t.id, 0));
+  teams.forEach((t) => {
+    championCounts.set(t.id, 0);
+    stageCounts.set(t.id, [0, 0, 0, 0, 0, 0, 0]);
+  });
   groups.forEach((g) => {
     const standings = new Map<number, { points: number; gd: number; gf: number; ga: number }>();
     teams.filter((t) => t.group_name === g).forEach((t) => {
@@ -61,7 +79,7 @@ export function runMonteCarloSimulations(
 
   for (let i = 0; i < iterations; i++) {
     const simulation = simulateTournament(teams, groups, players);
-    
+
     championCounts.set(
       simulation.champion,
       (championCounts.get(simulation.champion) || 0) + 1
@@ -87,16 +105,18 @@ export function runMonteCarloSimulations(
         }
       }
     });
+
+    // Aggregate stage reached per team
+    simulation.stageReached.forEach((stage, teamId) => {
+      const counts = stageCounts.get(teamId);
+      if (counts) counts[stage] = (counts[stage] || 0) + 1;
+    });
   }
 
   const champion = Array.from(championCounts.entries())
     .map(([teamId, count]) => {
       const team = teams.find((t) => t.id === teamId)!;
-      return {
-        teamId,
-        teamName: team.name,
-        probability: count / iterations,
-      };
+      return { teamId, teamName: team.name, probability: count / iterations };
     })
     .sort((a, b) => b.probability - a.probability)
     .slice(0, 10);
@@ -129,11 +149,29 @@ export function runMonteCarloSimulations(
         };
       })
       .sort((a, b) => b.points - a.points || b.goalDifference - a.goalDifference);
-
     return { groupName, standings: standingsArray };
   });
 
-  return { champion, goldenBoot, groupStandings: groupStandingsResult };
+  // Build stageProbabilities: cumulative (P of reaching at least stage S)
+  const stageProbabilities: StageProbability[] = teams.map((team) => {
+    const counts = stageCounts.get(team.id) || Array(7).fill(0);
+    // cumulative counts: count of simulations where team reached AT LEAST stage s
+    const atLeast = (s: number) =>
+      counts.slice(s).reduce((a, b) => a + b, 0) / iterations;
+    return {
+      teamId: team.id,
+      teamName: team.name,
+      groups: atLeast(1),
+      r32: atLeast(2),
+      r16: atLeast(3),
+      qf: atLeast(4),
+      sf: atLeast(5),
+      final: atLeast(6),
+      champion: atLeast(6), // stage 6 = champion (won final)
+    };
+  }).sort((a, b) => b.champion - a.champion);
+
+  return { champion, goldenBoot, groupStandings: groupStandingsResult, stageProbabilities };
 }
 
 function simulateTournament(
@@ -157,7 +195,19 @@ function simulateTournament(
     goalsFor: number;
     goalsAgainst: number;
   }>;
+  stageReached: Map<number, number>;
 } {
+  // Stage encoding:
+  // 0 = eliminated in groups
+  // 1 = advanced from groups
+  // 2 = won KO round 1 (R32 equivalent)
+  // 3 = won KO round 2 (R16 equivalent)
+  // 4 = won KO round 3 (QF equivalent)
+  // 5 = won KO round 4 (SF → finalist)
+  // 6 = champion (won final)
+  const stageReached = new Map<number, number>();
+  teams.forEach((t) => stageReached.set(t.id, 0));
+
   const groupResults: Array<{
     group: string;
     teamId: number;
@@ -186,14 +236,15 @@ function simulateTournament(
     advanceTeams.push(groupRunnersUp[(i + 1) % groupRunnersUp.length]);
   }
 
-  let champion = advanceTeams[0];
-  const teamProgress = new Map<number, number>();
+  // Mark advancing teams as stage 1
+  for (const teamId of advanceTeams) {
+    stageReached.set(teamId, 1);
+  }
 
-  groupResults.forEach((r) => {
-    teamProgress.set(r.teamId, (teamProgress.get(r.teamId) || 0) + 1);
-  });
-
+  // Knockout rounds — track stage progression
+  let koRound = 0;
   while (advanceTeams.length > 1) {
+    koRound++;
     const nextRound: number[] = [];
     for (let i = 0; i < advanceTeams.length; i += 2) {
       if (i + 1 < advanceTeams.length) {
@@ -207,31 +258,46 @@ function simulateTournament(
         );
         const homeGoals = samplePoisson(homeLambda);
         const awayGoals = samplePoisson(awayLambda);
+        let winner: number;
         if (homeGoals > awayGoals) {
-          nextRound.push(advanceTeams[i]);
-          teamProgress.set(advanceTeams[i], (teamProgress.get(advanceTeams[i]) || 0) + 1);
+          winner = advanceTeams[i];
         } else if (awayGoals > homeGoals) {
-          nextRound.push(advanceTeams[i + 1]);
-          teamProgress.set(advanceTeams[i + 1], (teamProgress.get(advanceTeams[i + 1]) || 0) + 1);
+          winner = advanceTeams[i + 1];
         } else {
-          const winner = Math.random() > 0.5 ? advanceTeams[i] : advanceTeams[i + 1];
-          nextRound.push(winner);
-          teamProgress.set(winner, (teamProgress.get(winner) || 0) + 1);
+          winner = Math.random() > 0.5 ? advanceTeams[i] : advanceTeams[i + 1];
         }
+        nextRound.push(winner);
       } else {
+        // Bye — team advances automatically
         nextRound.push(advanceTeams[i]);
-        teamProgress.set(advanceTeams[i], (teamProgress.get(advanceTeams[i]) || 0) + 1);
       }
     }
     advanceTeams.length = 0;
     advanceTeams.push(...nextRound);
+    // Mark survivors with current stage
+    const stage = Math.min(koRound + 1, 5); // cap at 5 before final
+    for (const teamId of advanceTeams) {
+      stageReached.set(teamId, stage);
+    }
   }
 
-  champion = advanceTeams[0];
+  // Final: the last remaining team is champion
+  const champion = advanceTeams[0];
+  stageReached.set(champion, 6);
+
+  const teamProgress = new Map<number, number>();
+  groupResults.forEach((r) => {
+    teamProgress.set(r.teamId, (teamProgress.get(r.teamId) || 0) + 1);
+  });
+  stageReached.forEach((stage, teamId) => {
+    if (stage > 1) {
+      teamProgress.set(teamId, (teamProgress.get(teamId) || 3) + stage);
+    }
+  });
 
   const topScorers = simulateTopScorers(players, teamProgress);
 
-  return { champion, topScorers, groupStandings: groupResults };
+  return { champion, topScorers, groupStandings: groupResults, stageReached };
 }
 
 function simulateGroupStage(
@@ -276,7 +342,6 @@ function simulateGroupStage(
       homeStanding.goalsAgainst += awayGoals;
       awayStanding.goalsFor += awayGoals;
       awayStanding.goalsAgainst += homeGoals;
-
       homeStanding.goalDifference += homeGoals - awayGoals;
       awayStanding.goalDifference += awayGoals - homeGoals;
 
@@ -323,7 +388,6 @@ function simulateTopScorers(
     const goals = Math.max(0, Math.floor(baseGoals * (0.5 + Math.random())));
     return { playerId: p.id, goals };
   });
-
   scored.sort((a, b) => b.goals - a.goals);
   return scored.slice(0, 5);
 }

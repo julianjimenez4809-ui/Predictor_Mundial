@@ -45,6 +45,12 @@ export default function RootLayout({
               >
                 Inicio
               </Link>
+              <Link
+                href="/bracket"
+                className="px-3 py-1.5 rounded text-[#e5e5e5] hover:text-[#00ff88] hover:bg-[#1e1e2a] transition-colors"
+              >
+                Bracket
+              </Link>
               <details className="relative group">
                 <summary className="list-none px-3 py-1.5 rounded text-[#e5e5e5] hover:text-[#00ff88] hover:bg-[#1e1e2a] transition-colors cursor-pointer">
                   Grupos
